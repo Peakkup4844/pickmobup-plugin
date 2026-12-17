@@ -8,11 +8,14 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityTransformEvent;
+import org.bukkit.event.entity.PigZapEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.world.EntitiesLoadEvent;
+
+import java.util.Collections;
 
 public class CleanupListener implements Listener {
 
@@ -53,6 +56,12 @@ public class CleanupListener implements Listener {
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onTransform(EntityTransformEvent event) {
         carryManager.onTransform(event.getEntity(), event.getTransformedEntities());
+    }
+
+    // Before 1.21 a pig struck by lightning fires only this, not EntityTransformEvent.
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPigZap(PigZapEvent event) {
+        carryManager.onTransform(event.getEntity(), Collections.singletonList(event.getPigZombie()));
     }
 
     // Entities saved mid-carry (e.g. left behind in an unloading chunk in PACKET mode,

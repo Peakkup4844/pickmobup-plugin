@@ -29,7 +29,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 
@@ -337,8 +336,8 @@ public class CarryManager {
             return;
         }
         endSession(player, s);
-        restoreState(s);
         if (!present) {
+            restoreState(s);
             return; // it died or despawned on our head before maintenance noticed: nothing to put down
         }
 
@@ -348,15 +347,7 @@ public class CarryManager {
         // protect it like a throw. Player re-declares isOnGround deprecated (the client reports
         // it), which is good enough for this.
         boolean falls = cfg().slowFalling() && !((Entity) player).isOnGround();
-        scheduler.runAtEntity(e, task -> {
-            // Skip if someone picked it up again before this ran (teleporting would knock it off them).
-            if (e.isValid() && !claimed.contains(e.getUniqueId())) {
-                CompletableFuture<Boolean> moved = EntityUtil.teleport(e, loc);
-                if (falls) {
-                    moved.whenComplete((ok, ex) -> applyThrow(e, null, true));
-                }
-            }
-        });
+        moveThenRestore(s, loc, falls ? () -> applyThrow(e, null, true) : null);
 
         messages.feedback(player, messageKey);
         cfg().playSound(player, "place");
@@ -375,8 +366,8 @@ public class CarryManager {
             return;
         }
         endSession(player, s);
-        restoreState(s);
         if (!present) {
+            restoreState(s);
             return; // it died or despawned on our head before maintenance noticed: nothing to throw
         }
 
@@ -390,16 +381,11 @@ public class CarryManager {
         // half inside a wall flies straight through it.
         final Location launch = clearSpot(s, player.getEyeLocation(), player.getLocation());
         final boolean applySlow = cfg().slowFalling();
-        scheduler.runAtEntity(e, task -> {
-            if (!e.isValid() || claimed.contains(e.getUniqueId())) {
-                return;
-            }
-            // Launch from the carrier's position (matters for PACKET mode where the
-            // real entity lags behind). teleportAsync finishes a tick later and wipes
-            // velocity, so the throw must be applied AFTER the teleport completes --
-            // otherwise the entity just drops off the player's head with no momentum.
-            EntityUtil.teleport(e, launch).whenComplete((ok, ex) -> applyThrow(e, velocity, applySlow));
-        });
+        // Launch from the carrier's position (matters for PACKET mode where the real entity
+        // lags behind). teleportAsync finishes a tick later and wipes velocity, so the throw
+        // must be applied AFTER the teleport completes -- otherwise the entity just drops off
+        // the player's head with no momentum.
+        moveThenRestore(s, launch, () -> applyThrow(e, velocity, applySlow));
 
         messages.feedback(player, "throw-success", "%power%", String.format(Locale.ROOT, "%.1f", power));
         cfg().playSound(player, "throw");
@@ -433,6 +419,35 @@ public class CarryManager {
         messages.clearCharge(player, meterShown);
         messages.feedback(player, "place-blocked");
         return false;
+    }
+
+    /**
+     * Move a released entity to {@code spot}, and only then give it back its AI and vulnerability.
+     * Dismounting leaves it at head height, which can be inside a ceiling or a wall until the
+     * teleport a tick later: restoring first let it suffocate there.
+     */
+    private void moveThenRestore(CarrySession s, Location spot, Runnable then) {
+        Entity e = s.entity;
+        try {
+            scheduler.runAtEntity(e, task -> {
+                // Skip if someone picked it up again before this ran: teleporting would knock it off
+                // them, and the new carry owns its state now.
+                if (!e.isValid() || claimed.contains(e.getUniqueId())) {
+                    return;
+                }
+                EntityUtil.teleport(e, spot).whenComplete((ok, ex) -> {
+                    if (claimed.contains(e.getUniqueId())) {
+                        return;
+                    }
+                    restoreState(s);
+                    if (then != null) {
+                        then.run();
+                    }
+                });
+            });
+        } catch (Throwable disabling) {
+            restoreState(s);
+        }
     }
 
     /** Apply the throw velocity (none for a mid-air place) and slow falling on the entity's region thread. */
@@ -595,16 +610,12 @@ public class CarryManager {
             s.strategy.dismount(player, e);
         } catch (Throwable ignored) {
         }
-        restoreState(s);
-        if (e != null) {
-            Location feet = player.getLocation();
-            Location loc = clearSpot(s, feet, feet);
-            scheduler.runAtEntity(e, task -> {
-                if (e.isValid() && !claimed.contains(e.getUniqueId())) {
-                    EntityUtil.teleport(e, loc);
-                }
-            });
+        if (!isPresent(e)) {
+            restoreState(s);
+            return;
         }
+        Location feet = player.getLocation();
+        moveThenRestore(s, clearSpot(s, feet, feet), null);
     }
 
     /**
