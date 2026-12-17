@@ -30,11 +30,17 @@ Supports **Spigot / Paper / Folia** from **1.20.1** through the latest version (
 | **Hold Shift** (while carrying) | Charge power — a bar animates on the actionbar |
 | **Release Shift** (while charging) | Launch the entity toward your look direction, with force based on the charge at release |
 
-While airborne, the entity gets **Slow Falling** until it touches the ground.
+While airborne, the entity gets **Slow Falling** until it touches the ground or water. This also applies when you set it
+down in mid-air (for example while holding on to a ladder). Entities are set down and launched from a spot where they
+fit, so they never start inside a wall.
+
+While an entity is being carried, nobody can interact with it (buckets, leads, riding, trading...).
+Players in spectator mode can't pick anything up.
 
 ## Commands / Permissions
 
-- `/pmu reload` — reload config and lang files (`pickmobup.admin`)
+- `/pmu reload` — reload config and lang files (`pickmobup.admin`). If either file has a YAML error, the current
+  settings stay in place and the error is printed to the console.
 - `pickmobup.use` — can pick up/throw entities (default: true)
 - `pickmobup.carryplayers` — can pick up other players (default: op)
 
@@ -44,9 +50,17 @@ While airborne, the entity gets **Slow Falling** until it touches the ground.
   max throw force, speed, sounds, etc.
 - `lang.yml` — all plugin messages (`&` color codes)
 
+Armor stands can be carried too. If you use them as decorations, add `ARMOR_STAND` to `entity-filter.list`
+(in `BLACKLIST` mode).
+
 ### Carry mode (`mount-mode`)
 
-- `PASSENGER` *(recommended)* — uses vanilla mechanics, no extra plugin required
+- `PASSENGER` *(recommended)* — uses vanilla mechanics, no extra plugin required.
+  Two limitations come from the server itself:
+  - Spigot and Paper refuse to teleport a player who has a passenger, so other plugins' `/spawn`, `/home` or `/tpa`
+    fail while you carry something (Folia takes the passenger along). Set it down first, or use `PACKET`.
+  - A mob riding a player is never saved to disk, so it is lost if the server crashes mid-carry.
+    A normal shutdown is fine: the plugin sets everything down first.
 - `PACKET` — renders via packets (requires the **PacketEvents** plugin)
   Falls back to `PASSENGER` automatically if PacketEvents isn't found
 

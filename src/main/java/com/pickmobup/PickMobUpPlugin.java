@@ -10,9 +10,14 @@ import com.pickmobup.listener.SneakListener;
 import com.pickmobup.message.MessageService;
 import com.tcoded.folialib.FoliaLib;
 import org.bukkit.World;
+import org.bukkit.configuration.InvalidConfigurationException;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Entity;
 import org.bukkit.plugin.PluginManager;
 import org.bukkit.plugin.java.JavaPlugin;
+
+import java.io.File;
+import java.io.IOException;
 
 public final class PickMobUpPlugin extends JavaPlugin {
 
@@ -30,7 +35,13 @@ public final class PickMobUpPlugin extends JavaPlugin {
         saveDefaultConfig();
         this.pluginConfig = new PluginConfig(this);
         this.lang = new Lang(this);
-        reloadAll();
+        String problem = yamlProblem();
+        if (problem != null) {
+            // Nothing earlier to keep: Bukkit falls back to the bundled defaults (every world allowed).
+            getLogger().severe(problem + " - ใช้ค่าเริ่มต้นของปลั๊กอินแทน (เปิดทุกโลก, entity-filter เริ่มต้น)"
+                    + " จนกว่าจะแก้ไฟล์แล้ว /pmu reload");
+        }
+        loadAll();
 
         PluginManager pm = getServer().getPluginManager();
         this.packetEventsAvailable = pm.isPluginEnabled("packetevents") || pm.isPluginEnabled("PacketEvents");
@@ -69,10 +80,44 @@ public final class PickMobUpPlugin extends JavaPlugin {
         }
     }
 
-    public void reloadAll() {
+    /**
+     * Re-read config.yml and lang.yml. Returns false, keeping the current settings, if either
+     * file has a YAML error.
+     */
+    public boolean reloadAll() {
+        String problem = yamlProblem();
+        if (problem != null) {
+            getLogger().severe(problem + " - ยังใช้ค่าเดิมอยู่");
+            return false;
+        }
+        loadAll();
+        return true;
+    }
+
+    private void loadAll() {
         reloadConfig();
         pluginConfig.load();
         lang.load();
+    }
+
+    /**
+     * reloadConfig() and YamlConfiguration.loadConfiguration only log a YAML error and carry on
+     * with an empty file over the bundled defaults (every world allowed, the default filter),
+     * so parse the files ourselves first. Returns what is wrong, or null.
+     */
+    private String yamlProblem() {
+        for (String name : new String[] {"config.yml", "lang.yml"}) {
+            File file = new File(getDataFolder(), name);
+            if (!file.isFile()) {
+                continue; // a missing file is re-created / falls back to the bundled one
+            }
+            try {
+                new YamlConfiguration().load(file);
+            } catch (IOException | InvalidConfigurationException e) {
+                return name + " โหลดไม่ได้: " + e.getMessage();
+            }
+        }
+        return null;
     }
 
     public FoliaLib getFoliaLib() {

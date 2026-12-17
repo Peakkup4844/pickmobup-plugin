@@ -5,6 +5,8 @@ import com.pickmobup.config.Lang;
 import com.pickmobup.config.PluginConfig;
 import com.tcoded.folialib.impl.PlatformScheduler;
 import com.tcoded.folialib.wrapper.task.WrappedTask;
+import net.md_5.bungee.api.ChatMessageType;
+import net.md_5.bungee.api.chat.TextComponent;
 import org.bukkit.Bukkit;
 import org.bukkit.boss.BossBar;
 import org.bukkit.entity.Player;
@@ -134,11 +136,22 @@ public class MessageService {
         }
     }
 
-    /** Remove the live charge bar (on throw / place / abort). */
-    public void clearCharge(Player player) {
+    /**
+     * Remove the live charge meter (on throw / place / abort). An action-bar meter would
+     * otherwise stay up for a few seconds after the throw, so it is blanked if one was shown.
+     */
+    public void clearCharge(Player player, boolean meterShown) {
         BossBar bar = chargeBars.remove(player.getUniqueId());
         if (bar != null) {
             removeBar(bar);
+        }
+        MessageChannel out = cfg().chargeOutput();
+        if (meterShown && (out == MessageChannel.ACTIONBAR || out == MessageChannel.CHAT)) {
+            try {
+                player.spigot().sendMessage(ChatMessageType.ACTION_BAR, new TextComponent(""));
+            } catch (Throwable ignored) {
+                // Player gone: nothing to clear.
+            }
         }
     }
 
@@ -146,7 +159,7 @@ public class MessageService {
 
     /** Remove every boss bar belonging to a single player. */
     public void clear(Player player) {
-        clearCharge(player);
+        clearCharge(player, false);
         FeedbackBar fb = feedbackBars.remove(player.getUniqueId());
         if (fb != null) {
             if (fb.removalTask != null) {

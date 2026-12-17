@@ -21,8 +21,9 @@ import java.nio.charset.StandardCharsets;
 public class Lang {
 
     private final JavaPlugin plugin;
-    private FileConfiguration messages;
-    private String prefix = "";
+    // Replaced whole on reload and read from every region thread on Folia.
+    private volatile FileConfiguration messages;
+    private volatile String prefix = "";
 
     public Lang(JavaPlugin plugin) {
         this.plugin = plugin;
@@ -33,14 +34,18 @@ public class Lang {
         if (!file.exists()) {
             plugin.saveResource("lang.yml", false);
         }
-        this.messages = YamlConfiguration.loadConfiguration(file);
+        // Build it completely before publishing: a message sent from another thread meanwhile
+        // must not see the new file without its defaults.
+        FileConfiguration loaded = YamlConfiguration.loadConfiguration(file);
         // Fall back to the bundled lang.yml for keys missing from an older copy on disk.
         InputStream bundled = plugin.getResource("lang.yml");
         if (bundled != null) {
-            messages.setDefaults(YamlConfiguration.loadConfiguration(
+            loaded.setDefaults(YamlConfiguration.loadConfiguration(
                     new InputStreamReader(bundled, StandardCharsets.UTF_8)));
         }
-        this.prefix = raw("prefix");
+        String loadedPrefix = loaded.getString("prefix");
+        this.messages = loaded;
+        this.prefix = loadedPrefix != null ? loadedPrefix : "";
     }
 
     public String raw(String key) {

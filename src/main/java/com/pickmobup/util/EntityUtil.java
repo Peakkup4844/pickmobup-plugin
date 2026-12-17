@@ -1,8 +1,10 @@
 package com.pickmobup.util;
 
 import org.bukkit.Location;
+import org.bukkit.World;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
+import org.bukkit.util.BoundingBox;
 
 import java.lang.reflect.Method;
 import java.util.Locale;
@@ -67,6 +69,63 @@ public final class EntityUtil {
         } catch (Throwable ignored) {
             return CompletableFuture.completedFuture(false);
         }
+    }
+
+    /**
+     * The first spot from {@code desired} down to {@code floor} (half a block at a time, each
+     * tried as given and centred on its block) where an entity of this size doesn't start
+     * inside a block, or null if there is none. Vanilla collision ignores a block the hitbox
+     * already overlaps, so an entity put partly inside a wall walks or flies straight through
+     * it. Reads blocks: call on the thread that owns them.
+     */
+    public static Location clearSpot(Location desired, Location floor, double width, double height) {
+        double y = desired.getY();
+        while (true) {
+            Location at = desired.clone();
+            at.setY(y);
+            if (isClear(at, width, height)) {
+                return at;
+            }
+            Location centred = at.clone();
+            centred.setX(at.getBlockX() + 0.5);
+            centred.setZ(at.getBlockZ() + 0.5);
+            if (isClear(centred, width, height)) {
+                return centred;
+            }
+            if (y <= floor.getY()) {
+                return null;
+            }
+            y = Math.max(floor.getY(), y - 0.5);
+        }
+    }
+
+    private static boolean isClear(Location at, double width, double height) {
+        World world = at.getWorld();
+        if (world == null) {
+            return true;
+        }
+        double half = width / 2.0;
+        double e = 1.0E-4; // standing on the floor or touching a wall is not being inside it
+        BoundingBox box = new BoundingBox(
+                at.getX() - half + e, at.getY() + e, at.getZ() - half + e,
+                at.getX() + half - e, at.getY() + height - e, at.getZ() + half - e);
+        for (int x = floor(box.getMinX()); x <= floor(box.getMaxX()); x++) {
+            for (int y = floor(box.getMinY()); y <= floor(box.getMaxY()); y++) {
+                for (int z = floor(box.getMinZ()); z <= floor(box.getMaxZ()); z++) {
+                    // Block-relative boxes; air and plants have none.
+                    for (BoundingBox part : world.getBlockAt(x, y, z).getCollisionShape().getBoundingBoxes()) {
+                        if (part.shift(x, y, z).overlaps(box)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static int floor(double v) {
+        return (int) Math.floor(v);
     }
 
     public static String displayName(Entity entity) {

@@ -10,22 +10,28 @@ import com.pickmobup.mount.PassengerMountStrategy;
 import com.pickmobup.util.EntityUtil;
 import com.tcoded.folialib.impl.PlatformScheduler;
 import com.tcoded.folialib.wrapper.task.WrappedTask;
+import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.NamespacedKey;
 import org.bukkit.entity.Entity;
+import org.bukkit.entity.HumanEntity;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
+import org.bukkit.entity.Villager;
 import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
 import org.bukkit.util.Vector;
 
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.logging.Level;
 
 public class CarryManager {
 
@@ -37,15 +43,21 @@ public class CarryManager {
     private final Map<UUID, CarrySession> sessions = new ConcurrentHashMap<>();
     /** entity UUIDs currently claimed, so the same entity can't be grabbed twice (also covers PACKET mode). */
     private final Set<UUID> claimed = ConcurrentHashMap.newKeySet();
+    /** thrown entity UUID -> the task that strips our Slow Falling once it lands. */
+    private final Map<UUID, WrappedTask> landingTasks = new ConcurrentHashMap<>();
 
     private final PassengerMountStrategy passengerStrategy = new PassengerMountStrategy();
     private MountStrategy packetStrategy; // lazily created only if PacketEvents present
     private boolean warnedPacketMissing;
+    private boolean packetUnusable; // a "PacketEvents" plugin without the API we were built against
 
     /**
      * The entity's pre-carry AI/invulnerability, persisted on the entity itself so an
-     * entity saved mid-carry (chunk unloaded in PACKET mode, carried player quit, crash)
-     * is repaired the next time it loads instead of staying frozen and invulnerable.
+     * entity saved mid-carry (left in an unloading chunk or a crash in PACKET mode, a
+     * carried player quitting) is repaired the next time it loads instead of staying
+     * frozen and invulnerable. A mob carried in PASSENGER mode is not saved at all while
+     * it rides a player (vanilla skips passengers and players don't store theirs), so a
+     * crash mid-carry loses it; a normal shutdown puts everything down first.
      */
     private final NamespacedKey prevAiKey;
     private final NamespacedKey prevInvulnKey;
@@ -62,12 +74,23 @@ public class CarryManager {
         return sessions.containsKey(id);
     }
 
+    /** Whether the entity is currently being carried by someone. */
+    public boolean isClaimed(Entity entity) {
+        return claimed.contains(entity.getUniqueId());
+    }
+
     private PluginConfig cfg() {
         return plugin.config();
     }
 
     private long msToTicks(long ms) {
         return Math.max(1L, ms / 50L);
+    }
+
+    private void debug(String message) {
+        if (cfg().debug()) {
+            plugin.getLogger().info("[debug] " + message);
+        }
     }
 
     // ---- pickup ----------------------------------------------------------
@@ -86,6 +109,12 @@ public class CarryManager {
         PluginConfig cfg = cfg();
 
         // Silent rejections: not our concern -> let vanilla handle the click.
+        if (player.getGameMode() == GameMode.SPECTATOR) {
+            return false; // they pass through walls: no carrying mobs out of pens or into the void
+        }
+        if (claimed.contains(player.getUniqueId())) {
+            return false; // being carried (PACKET mode leaves a carried player free to click)
+        }
         if (!player.hasPermission("pickmobup.use")) {
             return false;
         }
@@ -105,42 +134,72 @@ public class CarryManager {
             messages.feedback(player, "already-carrying");
             return true;
         }
-
-        // Atomic claim guards against duplicate/concurrent pickups (incl. PACKET mode).
+        if (claimed.contains(target.getUniqueId())) {
+            messages.feedback(player, "entity-already-carried");
+            return true;
+        }
+        // Riding / ridden by something, or itself carrying (PACKET mode leaves no real passenger to see).
         if (!target.getPassengers().isEmpty() || target.getVehicle() != null
-                || !claimed.add(target.getUniqueId())) {
+                || isCarrying(target.getUniqueId())) {
+            messages.feedback(player, "entity-busy");
+            return true;
+        }
+        // Atomic claim guards against duplicate/concurrent pickups (incl. PACKET mode).
+        if (!claimed.add(target.getUniqueId())) {
             messages.feedback(player, "entity-already-carried");
             return true;
         }
 
         CarrySession session = new CarrySession(player.getUniqueId(), target);
-        session.strategy = resolveStrategy();
         session.ignoreNextSneakRelease = true;
-
-        // Undo a stale mark first so we don't record the frozen state as the "previous" one.
-        recoverIfOrphaned(target);
-        PersistentDataContainer pdc = target.getPersistentDataContainer();
-        if (cfg.disableAi() && !(target instanceof Player)) {
-            LivingEntity le = (LivingEntity) target;
-            session.aiChanged = true;
-            session.prevAi = le.hasAI();
-            pdc.set(prevAiKey, PersistentDataType.BYTE, (byte) (session.prevAi ? 1 : 0));
-            le.setAI(false);
-        }
-        if (cfg.invulnerable()) {
-            session.invulnChanged = true;
-            session.prevInvuln = target.isInvulnerable();
-            pdc.set(prevInvulnKey, PersistentDataType.BYTE, (byte) (session.prevInvuln ? 1 : 0));
-            target.setInvulnerable(true);
-        }
-
+        boolean mounted = false;
         try {
-            session.strategy.mount(player, target);
+            session.strategy = resolveStrategy();
+            session.width = target.getWidth();
+            session.height = target.getHeight();
+
+            // Undo a stale mark first so we don't record the frozen state as the "previous" one.
+            recoverIfOrphaned(target);
+            wakeUp((LivingEntity) target);
+            PersistentDataContainer pdc = target.getPersistentDataContainer();
+            if (cfg.disableAi() && !(target instanceof Player)) {
+                LivingEntity le = (LivingEntity) target;
+                session.aiChanged = true;
+                session.prevAi = le.hasAI();
+                pdc.set(prevAiKey, PersistentDataType.BYTE, (byte) (session.prevAi ? 1 : 0));
+                le.setAI(false);
+            }
+            // isInvulnerable() also reports immunity that passes (a player whose client is still
+            // loading after join/respawn, a Warden digging or emerging), while setInvulnerable writes
+            // the flag that is saved: only ever add our own flag and take it off again, never write
+            // true back. Something already invulnerable needs nothing from us.
+            if (cfg.invulnerable() && !target.isInvulnerable()) {
+                session.invulnChanged = true;
+                session.prevInvuln = false;
+                pdc.set(prevInvulnKey, PersistentDataType.BYTE, (byte) 0);
+                target.setInvulnerable(true);
+            }
+
+            mounted = session.strategy.mount(player, target);
+            if (!mounted) {
+                debug("Mount of " + target.getType() + " on " + player.getName()
+                        + " was refused (EntityMountEvent cancelled by another plugin?)");
+            }
         } catch (Throwable t) {
+            plugin.getLogger().log(Level.WARNING, "อุ้มไม่สำเร็จ: " + target.getType(), t);
+        }
+
+        if (!mounted) {
+            // Undo everything above: the claim, the frozen state and any partial mount.
+            if (session.strategy != null) {
+                try {
+                    session.strategy.dismount(player, target);
+                } catch (Throwable ignored) {
+                }
+            }
             restoreState(session);
             claimed.remove(target.getUniqueId());
             messages.feedback(player, "cannot-carry-entity");
-            plugin.getLogger().warning("อุ้มไม่สำเร็จ: " + t.getMessage());
             return true;
         }
 
@@ -152,20 +211,42 @@ public class CarryManager {
         return true;
     }
 
+    /**
+     * A sleeping villager or player keeps its bed (and a villager is put back beside it when it
+     * wakes up) unless woken first: riding only changes the pose.
+     */
+    private static void wakeUp(LivingEntity target) {
+        if (!target.isSleeping()) {
+            return;
+        }
+        if (target instanceof Villager) {
+            ((Villager) target).wakeup();
+        } else if (target instanceof HumanEntity) {
+            ((HumanEntity) target).wakeup(false);
+        }
+    }
+
     private MountStrategy resolveStrategy() {
-        if (cfg().mountMode() == MountMode.PACKET) {
-            if (plugin.isPacketEventsAvailable()) {
-                if (packetStrategy == null) {
-                    packetStrategy = new PacketMountStrategy();
-                }
-                return packetStrategy;
-            }
+        if (cfg().mountMode() != MountMode.PACKET) {
+            return passengerStrategy;
+        }
+        if (!plugin.isPacketEventsAvailable()) {
             if (!warnedPacketMissing) {
                 warnedPacketMissing = true;
                 plugin.getLogger().warning("mount-mode=PACKET แต่ไม่พบปลั๊กอิน PacketEvents - fallback เป็น PASSENGER");
             }
+            return passengerStrategy;
         }
-        return passengerStrategy;
+        if (packetStrategy == null && !packetUnusable) {
+            try {
+                packetStrategy = new PacketMountStrategy(scheduler::isOwnedByCurrentRegion);
+            } catch (LinkageError incompatible) {
+                packetUnusable = true;
+                plugin.getLogger().log(Level.WARNING,
+                        "PacketEvents ที่ติดตั้งไว้ใช้กับปลั๊กอินนี้ไม่ได้ - fallback เป็น PASSENGER", incompatible);
+            }
+        }
+        return packetStrategy != null ? packetStrategy : passengerStrategy;
     }
 
     // ---- sneak handling --------------------------------------------------
@@ -214,7 +295,7 @@ public class CarryManager {
 
     private void beginCharge(Player player, CarrySession s) {
         s.charging = true;
-        s.chargeStartMillis = System.currentTimeMillis();
+        s.chargeStartNanos = System.nanoTime();
         if (!cfg().throwEnabled()) {
             return; // no meter; the release places the entity with the "throw-disabled" notice.
         }
@@ -232,7 +313,8 @@ public class CarryManager {
     }
 
     private double chargeFraction(CarrySession s) {
-        long elapsed = System.currentTimeMillis() - s.chargeStartMillis;
+        // Monotonic clock: a wall-clock step back mid-charge must not give a negative (reversed) throw.
+        long elapsed = Math.max(0L, (System.nanoTime() - s.chargeStartNanos) / 1_000_000L);
         long cycleMs = (long) cfg().chargeCycleTicks() * 50L;
         if (cycleMs <= 0) {
             return 1.0;
@@ -250,18 +332,29 @@ public class CarryManager {
 
     private void place(Player player, CarrySession s, String messageKey) {
         Entity e = s.entity;
-        endSession(player, s);
-
-        try {
-            s.strategy.dismount(player, e);
-        } catch (Throwable ignored) {
+        boolean present = isPresent(e);
+        if (!detachForRelease(player, s)) {
+            return;
         }
+        endSession(player, s);
         restoreState(s);
+        if (!present) {
+            return; // it died or despawned on our head before maintenance noticed: nothing to put down
+        }
 
-        Location loc = player.getLocation();
+        Location feet = player.getLocation();
+        Location loc = clearSpot(s, feet, feet);
+        // Put down in mid-air (holding on to a ladder, flying, on scaffolding): it falls, so
+        // protect it like a throw. Player re-declares isOnGround deprecated (the client reports
+        // it), which is good enough for this.
+        boolean falls = cfg().slowFalling() && !((Entity) player).isOnGround();
         scheduler.runAtEntity(e, task -> {
-            if (e.isValid()) {
-                EntityUtil.teleport(e, loc);
+            // Skip if someone picked it up again before this ran (teleporting would knock it off them).
+            if (e.isValid() && !claimed.contains(e.getUniqueId())) {
+                CompletableFuture<Boolean> moved = EntityUtil.teleport(e, loc);
+                if (falls) {
+                    moved.whenComplete((ok, ex) -> applyThrow(e, null, true));
+                }
             }
         });
 
@@ -277,23 +370,28 @@ public class CarryManager {
 
         double frac = chargeFraction(s);
         Entity e = s.entity;
-        endSession(player, s);
-
-        try {
-            s.strategy.dismount(player, e);
-        } catch (Throwable ignored) {
+        boolean present = isPresent(e);
+        if (!detachForRelease(player, s)) {
+            return;
         }
+        endSession(player, s);
         restoreState(s);
+        if (!present) {
+            return; // it died or despawned on our head before maintenance noticed: nothing to throw
+        }
 
         double power = frac * cfg().maxPowerBlocks();
         Vector dir = player.getEyeLocation().getDirection().normalize();
         final Vector velocity = dir.multiply(power * cfg().velocityPerBlock());
         velocity.setY(velocity.getY() + cfg().upwardBoost());
 
-        final Location launch = player.getEyeLocation();
+        // From the carrier's eyes, or lower / centred on the block where the mob doesn't start
+        // inside a block: collision ignores a block the hitbox already overlaps, so a mob launched
+        // half inside a wall flies straight through it.
+        final Location launch = clearSpot(s, player.getEyeLocation(), player.getLocation());
         final boolean applySlow = cfg().slowFalling();
         scheduler.runAtEntity(e, task -> {
-            if (!e.isValid()) {
+            if (!e.isValid() || claimed.contains(e.getUniqueId())) {
                 return;
             }
             // Launch from the carrier's position (matters for PACKET mode where the
@@ -307,33 +405,78 @@ public class CarryManager {
         cfg().playSound(player, "throw");
     }
 
-    /** Apply the throw velocity (and slow falling) on the entity's region thread. */
+    /**
+     * Dismount for a place/throw. Returns false, leaving the carry in place, if the entity is
+     * still on our head because another plugin cancelled the dismount.
+     */
+    private boolean detachForRelease(Player player, CarrySession s) {
+        boolean detached;
+        try {
+            detached = s.strategy.dismount(player, s.entity);
+        } catch (Throwable t) {
+            detached = true; // can't tell: release as before
+        }
+        if (detached) {
+            return true;
+        }
+        // Keep carrying; the next tap / hold starts over.
+        boolean meterShown = s.charging && cfg().throwEnabled();
+        s.charging = false;
+        if (s.chargeTask != null) {
+            s.chargeTask.cancel();
+            s.chargeTask = null;
+        }
+        if (s.pendingChargeTask != null) {
+            s.pendingChargeTask.cancel();
+            s.pendingChargeTask = null;
+        }
+        messages.clearCharge(player, meterShown);
+        messages.feedback(player, "place-blocked");
+        return false;
+    }
+
+    /** Apply the throw velocity (none for a mid-air place) and slow falling on the entity's region thread. */
     private void applyThrow(Entity e, Vector velocity, boolean applySlow) {
         scheduler.runAtEntity(e, task -> {
-            if (!e.isValid()) {
+            if (!e.isValid() || claimed.contains(e.getUniqueId())) {
                 return;
             }
-            e.setVelocity(velocity);
-            // Leave an existing Slow Falling (e.g. from a potion) alone: the landing check would strip it.
-            if (applySlow && e instanceof LivingEntity
-                    && !((LivingEntity) e).hasPotionEffect(PotionEffectType.SLOW_FALLING)) {
-                LivingEntity le = (LivingEntity) e;
-                int maxTicks = cfg().slowFallingMaxTicks();
-                le.addPotionEffect(new PotionEffect(
-                        PotionEffectType.SLOW_FALLING, maxTicks, 0, false, false, false));
-                scheduleLandingRemoval(le, maxTicks);
+            if (velocity != null) {
+                e.setVelocity(velocity);
+            }
+            if (applySlow && e instanceof LivingEntity) {
+                applySlowFalling((LivingEntity) e);
             }
         });
     }
 
+    private void applySlowFalling(LivingEntity le) {
+        WrappedTask previous = landingTasks.remove(le.getUniqueId());
+        if (previous != null) {
+            // Still wearing our effect from an earlier throw: start over, or that throw's
+            // landing check / time limit strips it in the middle of this flight.
+            previous.cancel();
+            le.removePotionEffect(PotionEffectType.SLOW_FALLING);
+        } else if (le.hasPotionEffect(PotionEffectType.SLOW_FALLING)) {
+            return; // e.g. from a potion: leave it alone, the landing check would strip it
+        }
+        int maxTicks = cfg().slowFallingMaxTicks();
+        le.addPotionEffect(new PotionEffect(
+                PotionEffectType.SLOW_FALLING, maxTicks, 0, false, false, false));
+        scheduleLandingRemoval(le, maxTicks);
+    }
+
     private void scheduleLandingRemoval(LivingEntity entity, int maxTicks) {
+        final UUID id = entity.getUniqueId();
         final int grace = cfg().slowFallingGroundGraceTicks();
         final long period = 5L;
         final long[] elapsed = {0L};
         final WrappedTask[] ref = new WrappedTask[1];
         ref[0] = scheduler.runAtEntityTimer(entity, () -> {
             elapsed[0] += period;
-            boolean landed = entity.isValid() && elapsed[0] >= grace && entity.isOnGround();
+            // Water ends the fall too: a mob floating there never touches the ground.
+            boolean landed = entity.isValid() && elapsed[0] >= grace
+                    && (entity.isOnGround() || entity.isInWater());
             boolean timedOut = elapsed[0] >= maxTicks;
             if (!entity.isValid() || landed || timedOut) {
                 if (entity.isValid()) {
@@ -341,9 +484,11 @@ public class CarryManager {
                 }
                 if (ref[0] != null) {
                     ref[0].cancel();
+                    landingTasks.remove(id, ref[0]);
                 }
             }
-        }, period, period);
+        }, () -> landingTasks.remove(id, ref[0]), period, period); // Folia: entity removed
+        landingTasks.put(id, ref[0]);
     }
 
     // ---- maintenance & cleanup ------------------------------------------
@@ -359,29 +504,38 @@ public class CarryManager {
                 return;
             }
             Entity e = s.entity;
-            // Detect a mount broken externally (carrier changed world / was teleported,
-            // or the passenger was ejected by another plugin) so we restore the entity's
-            // AI/invulnerability and release the claim instead of orphaning it.
+            // Folia: an entity owned by another region can't be inspected from here (it throws and
+            // logs an error). A real passenger always shares our region, so one owned elsewhere has
+            // come off; PACKET mode's real entity may just lag behind until the follow below.
+            boolean local = e != null && scheduler.isOwnedByCurrentRegion(e);
+            // Detect a carry broken externally (the passenger was ejected or the carrier changed
+            // world, the entity died, or something else now rides or carries it) so we restore the
+            // entity's AI/invulnerability and release the claim instead of orphaning it.
             boolean attached;
             try {
                 attached = player.isOnline() && e != null && !e.isDead() && e.isValid()
-                        && s.strategy.isMounted(player, e);
-            } catch (Throwable offRegion) {
-                // Folia: the entity is owned by another region, so it can't still be on our head.
+                        && (local ? s.strategy.isMounted(player, e) : s.strategy.needsFollow());
+            } catch (Throwable t) {
                 attached = false;
             }
             if (!attached) {
+                debug("Carry of " + (e != null ? e.getType() : "?") + " by " + player.getName()
+                        + " broke externally; releasing it");
                 abort(player, s);
                 return;
             }
-            try {
-                s.strategy.maintain(player, e);
-            } catch (Throwable ignored) {
+            if (local) {
+                try {
+                    s.strategy.maintain(player, e);
+                } catch (Throwable ignored) {
+                }
             }
             if (s.strategy.needsFollow()) {
-                Location follow = player.getLocation();
+                Location feet = player.getLocation();
+                Location follow = clearSpot(s, feet, feet);
                 scheduler.runAtEntity(e, task -> {
-                    if (e.isValid()) {
+                    // A follow queued just before the carry ended must not drag the entity back.
+                    if (e.isValid() && sessions.get(s.carrierId) == s) {
                         EntityUtil.teleport(e, follow);
                     }
                 });
@@ -391,20 +545,43 @@ public class CarryManager {
 
     /** Carried entity became invalid / carrier left while maintenance was running. */
     private void abort(Player player, CarrySession s) {
-        Entity e = s.entity;
         endSession(player, s);
-        if (e != null && player != null && player.isOnline()) {
-            try {
-                if (e.isValid()) {
-                    s.strategy.dismount(player, e);
-                }
-            } catch (Throwable ignored) {
-            }
-        }
+        detachOnCarrierThread(player, s);
         restoreState(s);
     }
 
-    /** Player quit / died while carrying: drop the entity where they are. */
+    /**
+     * Detach on the carrier's thread: a release from the carried entity's side (a carried
+     * player quitting, a conversion) runs on the entity's thread, which on Folia may not own
+     * the carrier.
+     */
+    private void detachOnCarrierThread(Player carrier, CarrySession s) {
+        Entity e = s.entity;
+        if (e == null || carrier == null || !carrier.isOnline()) {
+            return;
+        }
+        Runnable detach = () -> {
+            try {
+                // A real passenger shares our region, so one owned elsewhere has already come off
+                // (and can't be inspected from here); PACKET mode's packet never touches the entity.
+                if (e.isValid() && (scheduler.isOwnedByCurrentRegion(e) || s.strategy.needsFollow())) {
+                    s.strategy.dismount(carrier, e);
+                }
+            } catch (Throwable ignored) {
+            }
+        };
+        if (scheduler.isOwnedByCurrentRegion(carrier)) {
+            detach.run();
+            return;
+        }
+        try {
+            scheduler.runAtEntity(carrier, task -> detach.run());
+        } catch (Throwable ignored) {
+            // Carrier gone: nothing left to detach from.
+        }
+    }
+
+    /** Player quit / died / became a spectator while carrying: drop the entity where they are. */
     public void drop(Player player) {
         // Boss bars are tracked per player even when nothing is carried.
         messages.clear(player);
@@ -420,9 +597,10 @@ public class CarryManager {
         }
         restoreState(s);
         if (e != null) {
-            Location loc = player.getLocation();
+            Location feet = player.getLocation();
+            Location loc = clearSpot(s, feet, feet);
             scheduler.runAtEntity(e, task -> {
-                if (e.isValid()) {
+                if (e.isValid() && !claimed.contains(e.getUniqueId())) {
                     EntityUtil.teleport(e, loc);
                 }
             });
@@ -430,19 +608,71 @@ public class CarryManager {
     }
 
     /**
-     * A carried entity is leaving the world (e.g. a carried player quit): release it
-     * now, before its AI/invulnerability are saved to disk.
+     * A carried entity is leaving the world or can't stay carried (e.g. a carried player
+     * quit, died or became a spectator): release it now, before its AI/invulnerability
+     * are saved to disk.
      */
     public void releaseCarried(Entity entity) {
         if (!claimed.contains(entity.getUniqueId())) {
             return;
         }
-        for (CarrySession s : sessions.values()) {
-            if (s.entity != null && s.entity.getUniqueId().equals(entity.getUniqueId())) {
-                abort(plugin.getServer().getPlayer(s.carrierId), s);
-                return;
+        CarrySession s = findSession(entity);
+        if (s != null) {
+            abort(plugin.getServer().getPlayer(s.carrierId), s);
+        }
+    }
+
+    /**
+     * A carried entity is being replaced (zombie villager cured, struck by lightning, tadpole
+     * grown up, slime split...). Vanilla copies its carried NoAI/Invulnerable flags onto the
+     * replacement but not our pre-carry marks, so end the carry and give the replacements the
+     * entity's pre-carry state. Called on the entity's thread, before the replacements spawn.
+     */
+    public void onTransform(Entity original, List<Entity> replacements) {
+        if (!claimed.contains(original.getUniqueId())) {
+            return;
+        }
+        CarrySession s = findSession(original);
+        if (s == null) {
+            return;
+        }
+        boolean aiChanged = s.aiChanged;
+        boolean prevAi = s.prevAi;
+        boolean invulnChanged = s.invulnChanged;
+        boolean prevInvuln = s.prevInvuln;
+        Player carrier = plugin.getServer().getPlayer(s.carrierId);
+        debug(original.getType() + " carried by " + (carrier != null ? carrier.getName() : s.carrierId)
+                + " transformed; releasing it");
+        // Dismounting the original first also stops 1.20.x from seating the replacement on the carrier.
+        abort(carrier, s);
+        for (Entity r : replacements) {
+            if (r == null) {
+                continue;
+            }
+            if (aiChanged && r instanceof LivingEntity) {
+                ((LivingEntity) r).setAI(prevAi);
+            }
+            if (invulnChanged) {
+                r.setInvulnerable(prevInvuln);
+            }
+            PersistentDataContainer pdc = r.getPersistentDataContainer();
+            pdc.remove(prevAiKey);
+            pdc.remove(prevInvulnKey);
+            // Newer versions seat the replacement on the original's vehicle before firing the event.
+            if (carrier != null && carrier.equals(r.getVehicle())) {
+                r.leaveVehicle();
             }
         }
+    }
+
+    private CarrySession findSession(Entity entity) {
+        UUID id = entity.getUniqueId();
+        for (CarrySession s : sessions.values()) {
+            if (s.entity != null && s.entity.getUniqueId().equals(id)) {
+                return s;
+            }
+        }
+        return null;
     }
 
     /** Plugin disable: best-effort synchronous cleanup of everything. */
@@ -459,22 +689,47 @@ public class CarryManager {
                 }
             } catch (Throwable ignored) {
             }
-            restoreState(s);
+            // No scheduling while disabling: restore directly (whatever fails here is
+            // repaired from the pre-carry marks when the entity next loads).
+            if (s.entity != null) {
+                applyRestoreQuietly(s, s.entity);
+            }
         }
         sessions.clear();
         claimed.clear();
+        for (WrappedTask task : landingTasks.values()) {
+            task.cancel();
+        }
+        landingTasks.clear();
         messages.clearAll();
     }
 
     /** Remove the session, cancel its tasks and release the entity claim. */
     private void endSession(Player player, CarrySession s) {
+        boolean meterShown = s.charging && cfg().throwEnabled();
         sessions.remove(s.carrierId, s);
         cancelTasks(s);
         if (player != null) {
-            messages.clearCharge(player);
+            clearChargeMeter(player, meterShown);
         }
         if (s.entity != null) {
             claimed.remove(s.entity.getUniqueId());
+        }
+    }
+
+    /**
+     * The meter lives on the carrier's thread, which a release from the carried entity's
+     * side (e.g. a carried player quitting, on Folia) is not on.
+     */
+    private void clearChargeMeter(Player player, boolean meterShown) {
+        if (scheduler.isOwnedByCurrentRegion(player)) {
+            messages.clearCharge(player, meterShown);
+            return;
+        }
+        try {
+            scheduler.runAtEntity(player, task -> messages.clearCharge(player, meterShown));
+        } catch (Throwable ignored) {
+            // Carrier gone: nothing left on their screen to clear.
         }
     }
 
@@ -493,26 +748,60 @@ public class CarryManager {
         }
     }
 
+    /**
+     * Where to put the carried entity: {@code desired}, or the nearest spot down to {@code floor}
+     * where it doesn't start inside a block. Runs on the carrier's thread, which owns the blocks
+     * around the carrier.
+     */
+    private static Location clearSpot(CarrySession s, Location desired, Location floor) {
+        Location spot = EntityUtil.clearSpot(desired, floor, s.width, s.height);
+        if (spot != null) {
+            return spot;
+        }
+        // Nowhere is clear (e.g. a wide mob in a narrow corridor): centre it on the carrier's block.
+        Location centred = floor.clone();
+        centred.setX(floor.getBlockX() + 0.5);
+        centred.setZ(floor.getBlockZ() + 0.5);
+        return centred;
+    }
+
+    /** Whether the carried entity still exists. Off-region on Folia it can't be checked here; assume so. */
+    private static boolean isPresent(Entity e) {
+        try {
+            return e != null && e.isValid();
+        } catch (Throwable offRegion) {
+            return true;
+        }
+    }
+
     private void restoreState(CarrySession s) {
         Entity e = s.entity;
         if (e == null || (!s.aiChanged && !s.invulnChanged)) {
             return;
         }
+        if (scheduler.isOwnedByCurrentRegion(e)) {
+            applyRestoreQuietly(s, e);
+            return;
+        }
+        // Folia: the entity is owned by another region than the caller's (e.g. left behind
+        // after the carrier teleported); restore it on its own thread.
+        try {
+            scheduler.runAtEntity(e, task -> {
+                // Carried again before this ran: that carry already recovered it and owns its state now.
+                if (!claimed.contains(e.getUniqueId())) {
+                    applyRestoreQuietly(s, e);
+                }
+            });
+        } catch (Throwable ignored) {
+            // Plugin disabling: the pre-carry marks repair it when it next loads.
+        }
+    }
+
+    private void applyRestoreQuietly(CarrySession s, Entity e) {
         try {
             applyRestore(s, e);
-        } catch (Throwable offRegion) {
-            // Folia: the entity may now be owned by another region than the caller's
-            // (e.g. left behind after the carrier teleported); retry on its own thread.
-            try {
-                scheduler.runAtEntity(e, task -> {
-                    try {
-                        applyRestore(s, e);
-                    } catch (Throwable ignored) {
-                    }
-                });
-            } catch (Throwable ignored) {
-                // Plugin disabling: nothing more we can do.
-            }
+        } catch (Throwable ignored) {
+            // Whatever is left marked is repaired when the entity next loads.
         }
     }
 
@@ -537,8 +826,8 @@ public class CarryManager {
      */
     public void recoverIfOrphaned(Entity e) {
         PersistentDataContainer pdc = e.getPersistentDataContainer();
-        Byte prevAi = pdc.get(prevAiKey, PersistentDataType.BYTE);
-        Byte prevInvuln = pdc.get(prevInvulnKey, PersistentDataType.BYTE);
+        Byte prevAi = readMark(pdc, prevAiKey);
+        Byte prevInvuln = readMark(pdc, prevInvulnKey);
         if (prevAi == null && prevInvuln == null) {
             return;
         }
@@ -557,5 +846,10 @@ public class CarryManager {
             e.setInvulnerable(prevInvuln != 0);
             pdc.remove(prevInvulnKey);
         }
+    }
+
+    /** get() throws on a value of another type under our key (e.g. set with /data); treat it as absent. */
+    private static Byte readMark(PersistentDataContainer pdc, NamespacedKey key) {
+        return pdc.has(key, PersistentDataType.BYTE) ? pdc.get(key, PersistentDataType.BYTE) : null;
     }
 }

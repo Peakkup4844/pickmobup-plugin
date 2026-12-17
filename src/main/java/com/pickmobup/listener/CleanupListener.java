@@ -1,11 +1,15 @@
 package com.pickmobup.listener;
 
 import com.pickmobup.carry.CarryManager;
+import org.bukkit.GameMode;
 import org.bukkit.entity.Entity;
+import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.entity.EntityTransformEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
+import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.world.EntitiesLoadEvent;
@@ -25,9 +29,30 @@ public class CleanupListener implements Listener {
         carryManager.releaseCarried(event.getPlayer());
     }
 
-    @EventHandler
+    // MONITOR + ignoreCancelled: Paper lets plugins cancel a death (revives), so act only on a real one.
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onDeath(PlayerDeathEvent event) {
-        carryManager.drop(event.getEntity());
+        Player player = event.getEntity();
+        carryManager.drop(player);
+        // A carried player who dies is released too: with instant respawn they are valid again
+        // before maintenance looks, and PACKET mode has no real mount that would break.
+        carryManager.releaseCarried(player);
+    }
+
+    // Spectators pass through walls: they can't keep carrying, or stay carried.
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onGameModeChange(PlayerGameModeChangeEvent event) {
+        if (event.getNewGameMode() == GameMode.SPECTATOR) {
+            carryManager.drop(event.getPlayer());
+            carryManager.releaseCarried(event.getPlayer());
+        }
+    }
+
+    // A carried mob converting (cure, lightning, growing up, slime split...) hands its frozen
+    // state to the new entity: undo that and end the carry.
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onTransform(EntityTransformEvent event) {
+        carryManager.onTransform(event.getEntity(), event.getTransformedEntities());
     }
 
     // Entities saved mid-carry (e.g. left behind in an unloading chunk in PACKET mode,

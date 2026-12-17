@@ -19,7 +19,12 @@ public class CarrySession {
     public boolean ignoreNextSneakRelease;
 
     public boolean charging;
-    public long chargeStartMillis;
+    /** System.nanoTime() when charging began (monotonic, unlike the wall clock). */
+    public long chargeStartNanos;
+
+    /** The entity's size at pickup, for finding it a clear spot when it is put down or followed. */
+    public double width;
+    public double height;
 
     public WrappedTask pendingChargeTask;
     public WrappedTask chargeTask;

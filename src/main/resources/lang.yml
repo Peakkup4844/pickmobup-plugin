@@ -7,18 +7,19 @@ prefix: "&8[&bPickMobUp&8]&r "
 
 no-permission: "&cคุณไม่มีสิทธิ์ใช้งานสิ่งนี้"
 reload-success: "&aรีโหลดการตั้งค่าเรียบร้อยแล้ว"
-players-only: "&cคำสั่งนี้ใช้ได้เฉพาะผู้เล่นเท่านั้น"
+reload-failed: "&cconfig.yml หรือ lang.yml มีข้อผิดพลาด (ดูรายละเอียดใน console) - ยังใช้ค่าเดิมอยู่"
 unknown-command: "&7ใช้: &f/pmu reload"
 
 # %entity% = ชื่อ entity
 pickup-success: "&aอุ้ม &e%entity% &aขึ้นมาแล้ว! ย่อแตะเพื่อวาง / กดค้างเพื่อโยน"
 already-carrying: "&cคุณกำลังอุ้มอะไรอยู่แล้ว"
 cannot-carry-entity: "&cไม่สามารถอุ้ม entity ชนิดนี้ได้"
-cannot-carry-players: "&cไม่สามารถอุ้มผู้เล่นได้"
-world-disabled: "&cใช้งานในโลกนี้ไม่ได้"
 entity-already-carried: "&centity ตัวนี้ถูกอุ้มอยู่แล้ว"
+entity-busy: "&centity ตัวนี้กำลังขี่ ถูกขี่ หรืออุ้มอะไรอยู่"
 
 place-success: "&aวาง entity ลงเรียบร้อย"
+# ปลั๊กอินอื่นไม่ยอมให้ entity ลงจากหัว จึงยังอุ้มอยู่
+place-blocked: "&cวาง entity ลงไม่ได้ตอนนี้ - ยังอุ้มอยู่"
 
 # %power% = แรงโยนโดยประมาณ (บล็อค)
 throw-success: "&aโยนออกไปด้วยแรง &e%power% &aบล็อค!"

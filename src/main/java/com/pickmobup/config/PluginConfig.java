@@ -96,9 +96,11 @@ public class PluginConfig {
         this.slowFallingGroundGraceTicks = Math.max(0, c.getInt("slow-falling-ground-grace-ticks", 10));
         this.slowFallingMaxTicks = Math.max(20, c.getInt("throw.slow-falling-max-ticks", 600));
 
-        this.soundPickup = emptyToNull(c.getString("sounds.pickup", ""));
-        this.soundPlace = emptyToNull(c.getString("sounds.place", ""));
-        this.soundThrow = emptyToNull(c.getString("sounds.throw", ""));
+        // No inline default: getString(path, def) would bypass the bundled config.yml defaults, so a
+        // missing key would mean silence. An empty value still turns the sound off.
+        this.soundPickup = emptyToNull(c.getString("sounds.pickup"));
+        this.soundPlace = emptyToNull(c.getString("sounds.place"));
+        this.soundThrow = emptyToNull(c.getString("sounds.throw"));
 
         this.messageOutput = parseEnum(c.getString("messages.output", "CHAT"), MessageChannel.class, MessageChannel.CHAT);
         this.chargeOutput = parseEnum(c.getString("messages.charge-output", "ACTIONBAR"), MessageChannel.class, MessageChannel.ACTIONBAR);
