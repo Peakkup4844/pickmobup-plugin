@@ -154,12 +154,12 @@ public class CarryManager {
         boolean mounted = false;
         try {
             session.strategy = resolveStrategy();
-            session.width = target.getWidth();
-            session.height = target.getHeight();
 
             // Undo a stale mark first so we don't record the frozen state as the "previous" one.
             recoverIfOrphaned(target);
             wakeUp((LivingEntity) target);
+            session.width = target.getWidth(); // after waking: a sleeping mob measures 0.2 x 0.2
+            session.height = target.getHeight();
             PersistentDataContainer pdc = target.getPersistentDataContainer();
             if (cfg.disableAi() && !(target instanceof Player)) {
                 LivingEntity le = (LivingEntity) target;
@@ -332,6 +332,12 @@ public class CarryManager {
     private void place(Player player, CarrySession s, String messageKey) {
         Entity e = s.entity;
         boolean present = isPresent(e);
+        Location feet = player.getLocation();
+        Location loc = present ? EntityUtil.clearSpot(feet, feet, s.width, s.height) : null;
+        if (present && loc == null) {
+            keepCarrying(player, s, "no-space"); // forcing it in would put it inside a block
+            return;
+        }
         if (!detachForRelease(player, s)) {
             return;
         }
@@ -341,8 +347,6 @@ public class CarryManager {
             return; // it died or despawned on our head before maintenance noticed: nothing to put down
         }
 
-        Location feet = player.getLocation();
-        Location loc = clearSpot(s, feet, feet);
         // Put down in mid-air (holding on to a ladder, flying, on scaffolding): it falls, so
         // protect it like a throw. Player re-declares isOnGround deprecated (the client reports
         // it), which is good enough for this.
@@ -362,6 +366,16 @@ public class CarryManager {
         double frac = chargeFraction(s);
         Entity e = s.entity;
         boolean present = isPresent(e);
+        // From the carrier's eyes, or lower / aside where the mob doesn't start inside a block:
+        // collision ignores a block the hitbox already overlaps, so a mob launched half inside a
+        // wall flies straight through it. No such spot: it doesn't fit here, keep it.
+        final Location launch = present
+                ? EntityUtil.clearSpot(player.getEyeLocation(), player.getLocation(), s.width, s.height)
+                : null;
+        if (present && launch == null) {
+            keepCarrying(player, s, "no-space");
+            return;
+        }
         if (!detachForRelease(player, s)) {
             return;
         }
@@ -376,10 +390,6 @@ public class CarryManager {
         final Vector velocity = dir.multiply(power * cfg().velocityPerBlock());
         velocity.setY(velocity.getY() + cfg().upwardBoost());
 
-        // From the carrier's eyes, or lower / centred on the block where the mob doesn't start
-        // inside a block: collision ignores a block the hitbox already overlaps, so a mob launched
-        // half inside a wall flies straight through it.
-        final Location launch = clearSpot(s, player.getEyeLocation(), player.getLocation());
         final boolean applySlow = cfg().slowFalling();
         // Launch from the carrier's position (matters for PACKET mode where the real entity
         // lags behind). teleportAsync finishes a tick later and wipes velocity, so the throw
@@ -405,7 +415,12 @@ public class CarryManager {
         if (detached) {
             return true;
         }
-        // Keep carrying; the next tap / hold starts over.
+        keepCarrying(player, s, "place-blocked");
+        return false;
+    }
+
+    /** The release can't happen now: keep carrying; the next tap / hold starts over. */
+    private void keepCarrying(Player player, CarrySession s, String messageKey) {
         boolean meterShown = s.charging && cfg().throwEnabled();
         s.charging = false;
         if (s.chargeTask != null) {
@@ -417,8 +432,7 @@ public class CarryManager {
             s.pendingChargeTask = null;
         }
         messages.clearCharge(player, meterShown);
-        messages.feedback(player, "place-blocked");
-        return false;
+        messages.feedback(player, messageKey);
     }
 
     /**
@@ -760,9 +774,9 @@ public class CarryManager {
     }
 
     /**
-     * Where to put the carried entity: {@code desired}, or the nearest spot down to {@code floor}
-     * where it doesn't start inside a block. Runs on the carrier's thread, which owns the blocks
-     * around the carrier.
+     * Where to put the carried entity when the release can't be refused (the carrier quit or
+     * died) or for the PACKET follow: a clear spot, else the carrier's block. Runs on the
+     * carrier's thread, which owns the blocks around the carrier.
      */
     private static Location clearSpot(CarrySession s, Location desired, Location floor) {
         Location spot = EntityUtil.clearSpot(desired, floor, s.width, s.height);

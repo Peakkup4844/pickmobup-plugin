@@ -32,7 +32,8 @@ Supports **Spigot / Paper / Folia** from **1.20.1** through the latest version (
 
 While airborne, the entity gets **Slow Falling** until it touches the ground or water. This also applies when you set it
 down in mid-air (for example while holding on to a ladder). Entities are set down and launched from a spot where they
-fit, so they never start inside a wall.
+fit, so they never start inside a wall. If the space around you is too small for the entity, you keep carrying it and
+get a message; move somewhere more open and try again. (Quitting or dying always releases it.)
 
 While an entity is being carried, nobody can interact with it (buckets, leads, riding, trading...).
 Players in spectator mode can't pick anything up.
